@@ -86,6 +86,13 @@ impl Driver {
         }
     }
 
+    pub fn detach(&mut self, fd: RawFd) -> io::Result<()> {
+        match &mut self.fuse {
+            FuseDriver::Poll(driver) => driver.detach(fd),
+            FuseDriver::IoUring(driver) => driver.detach(fd),
+        }
+    }
+
     pub fn cancel(&mut self, key: ErasedKey) {
         match &mut self.fuse {
             FuseDriver::Poll(driver) => driver.cancel(key),

@@ -431,3 +431,90 @@ fn drop_with_inflight_ops() {
 
     drop(driver);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn detach_removes_registration_before_close() {
+    use std::os::unix::net::UnixStream;
+
+    use compio_driver::{DriverType, ToSharedFd, op::Recv};
+
+    let mut driver = Proactor::builder().build().unwrap();
+    if driver.driver_type() != DriverType::Poll {
+        return;
+    }
+    let registered = |driver: &Proactor, fd: i32| {
+        std::fs::read_to_string(format!("/proc/self/fdinfo/{}", driver.as_raw_fd()))
+            .unwrap()
+            .lines()
+            .any(|line| line.starts_with(&format!("tfd: {fd:>8} ")))
+    };
+
+    let poll = |driver: &mut Proactor, timeout: Duration| match driver.poll(Some(timeout)) {
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
+        res => res.unwrap(),
+    };
+
+    let (local, mut peer) = UnixStream::pair().unwrap();
+    local.set_nonblocking(true).unwrap();
+    let socket = SharedFd::new(local);
+    let fd = socket.as_raw_fd();
+    driver.attach(fd).unwrap();
+    let op = Recv::new(
+        socket.to_shared_fd(),
+        Vec::with_capacity(8),
+        RecvFlags::empty(),
+    );
+    let PushEntry::Pending(mut key) = driver.push(op) else {
+        panic!("nothing was sent yet");
+    };
+    // Register the source, then make it ready.
+    poll(&mut driver, Duration::ZERO);
+    peer.write_all(b"ping").unwrap();
+    let mut spins = 0;
+    let BufResult(res, _) = loop {
+        poll(&mut driver, Duration::from_millis(100));
+        spins += 1;
+        assert!(spins < 50, "receive never completed");
+        match driver.pop(key) {
+            PushEntry::Pending(k) => key = k,
+            PushEntry::Ready(res) => break res,
+        }
+    };
+    assert_eq!(res.unwrap(), 4);
+    // The drained queue keeps its registration until the next wait.
+    assert!(registered(&driver, fd));
+
+    driver.detach(fd).unwrap();
+    assert!(!registered(&driver, fd));
+
+    // Detached with an operation queued: the registration goes when the
+    // operation leaves the queue.
+    let op = Recv::new(
+        socket.to_shared_fd(),
+        Vec::with_capacity(8),
+        RecvFlags::empty(),
+    );
+    let PushEntry::Pending(mut key) = driver.push(op) else {
+        panic!("nothing was sent yet");
+    };
+    poll(&mut driver, Duration::ZERO);
+    assert!(registered(&driver, fd));
+    driver.detach(fd).unwrap();
+    assert!(registered(&driver, fd));
+    peer.write_all(b"pong").unwrap();
+    let mut spins = 0;
+    let BufResult(res, _) = loop {
+        poll(&mut driver, Duration::from_millis(100));
+        spins += 1;
+        assert!(spins < 50, "receive never completed");
+        match driver.pop(key) {
+            PushEntry::Pending(k) => key = k,
+            PushEntry::Ready(res) => break res,
+        }
+    };
+    assert_eq!(res.unwrap(), 4);
+    assert!(!registered(&driver, fd));
+    drop(socket);
+    poll(&mut driver, Duration::ZERO);
+}

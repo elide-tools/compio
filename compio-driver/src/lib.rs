@@ -205,6 +205,18 @@ impl Proactor {
         self.driver.attach(fd)
     }
 
+    /// Detach an fd from the driver before closing it, while the caller still
+    /// owns it.
+    ///
+    /// ## Platform specific
+    /// * polling: removes the fd's registration now, or once its queued
+    ///   operations finish, instead of after the close, when the number may
+    ///   already belong to another descriptor.
+    /// * IOCP & io-uring: it will do nothing but return `Ok(())`.
+    pub fn detach(&mut self, fd: RawFd) -> io::Result<()> {
+        self.driver.detach(fd)
+    }
+
     /// Cancel an operation with the pushed [`Key`].
     ///
     /// Returns the result if the key is unique and the operation is completed.
