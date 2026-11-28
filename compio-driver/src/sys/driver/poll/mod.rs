@@ -76,6 +76,9 @@ struct FdQueue {
     /// reports itself again as soon as it is registered, so the worst case is one delayed wakeup,
     /// never a lost one.
     stale: Mask,
+    /// Whether the owner detached the source while operations were queued: the registration is
+    /// removed as soon as the last of them leaves the queue, while it still holds the fd open.
+    detached: bool,
 }
 
 impl FdQueue {
@@ -359,6 +362,8 @@ impl Driver {
         };
         queue.remove(key);
         Self::mark_dirty(registry, dirty, fd);
+        // `key` holds the fd open.
+        self.release_detached(fd);
     }
 
     /// Remove one interest from the queue, and emit a cancelled entry.
@@ -386,6 +391,48 @@ impl Driver {
             self.dirty.retain(|listed| *listed != fd);
         }
         Ok(())
+    }
+
+    /// Remove `fd`'s registration while the caller still owns it, before closing it. Deferred
+    /// removal would otherwise act on the number after the close, when another thread may already
+    /// have reused it. Queued operations keep the fd open; the registration then goes when the last
+    /// of them leaves the queue.
+    ///
+    /// # Errors
+    /// Never fails; the signature matches the other drivers.
+    pub fn detach(&mut self, fd: RawFd) -> io::Result<()> {
+        if let Some(queue) = self.registry.get_mut(&fd) {
+            if queue.is_empty() {
+                self.release(fd);
+            } else {
+                queue.detached = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Release a detached source whose queue has drained.
+    fn release_detached(&mut self, fd: RawFd) {
+        if self
+            .registry
+            .get(&fd)
+            .is_some_and(|queue| queue.detached && queue.is_empty())
+        {
+            self.release(fd);
+        }
+    }
+
+    /// Drop `fd`'s state, deleting its registration while the fd is known to be open.
+    fn release(&mut self, fd: RawFd) {
+        let Some(queue) = self.registry.remove(&fd) else {
+            return;
+        };
+        if queue.armed.is_some() {
+            // SAFETY: the caller of `detach`, or the operation leaving the queue, holds it open.
+            let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+            self.poller().delete(borrowed).ok();
+        }
+        self.dirty.retain(|listed| *listed != fd);
     }
 
     pub fn cancel(&mut self, key: ErasedKey) {
@@ -560,6 +607,8 @@ impl Driver {
             return;
         };
         Self::mark_dirty(&mut self.registry, &mut self.dirty, fd);
+        // `key` holds the fd open.
+        self.release_detached(fd);
 
         let ready = {
             let mut op = key.borrow();

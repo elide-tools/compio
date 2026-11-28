@@ -51,6 +51,10 @@ impl Driver {
         Ok(())
     }
 
+    pub fn detach(&mut self, _fd: RawFd) -> io::Result<()> {
+        Ok(())
+    }
+
     pub fn cancel(&mut self, _: ErasedKey) {}
 
     pub(in crate::sys) fn default_extra(&self) -> StubExtra {

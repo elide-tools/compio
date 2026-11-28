@@ -457,6 +457,10 @@ impl Driver {
         Ok(())
     }
 
+    pub fn detach(&mut self, _fd: RawFd) -> io::Result<()> {
+        Ok(())
+    }
+
     pub fn cancel(&mut self, key: ErasedKey) {
         instrument!(compio_log::Level::TRACE, "cancel", ?key);
         trace!("cancel RawOp");
